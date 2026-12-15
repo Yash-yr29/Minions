@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="en">
+
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+    <title>Minions, a YouTube assistant</title>
+    <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap"
+        rel="stylesheet">
+    <link rel="stylesheet" href="panel.css">
+</head>
+
+<body>
+    <aside id="panel" aria-label="Minions assistant">
+        <header><span class="ic logo">M</span>
+            <div class="name"><b>Minions</b><span class="status" id="status">Looking for a video…</span></div>
+            <button class="ic g" id="size" aria-label="Expand panel">⤢</button><button class="ic g" id="min"
+                aria-label="Minimize">−</button><button class="ic g" id="close" aria-label="Close">×</button>
+        </header>
+        <div class="video g">
+            <div class="thumb" id="video-thumb"></div>
+            <div><b id="video-title">How neural networks actually learn</b><span class="mu" id="video-channel">Learning
+                    Lab on YouTube</span></div>
+        </div>
+
+        <main id="main">
+            <section id="chat">
+                <div class="hero">
+                    <div class="kick">Hello, I’m</div>
+                    <h2>Minions</h2>
+                    <div class="grad">Your YouTube AI companion</div>
+                    <p class="mu">Ask about this video and jump straight to the moment that answers you.</p>
+                </div>
+            </section>
+            <section id="sum" hidden></section>
+            <section id="marks" hidden></section>
+        </main>
+
+        <form class="ask g" id="form"><input id="q" placeholder="Ask anything, or type “summary”" aria-label="Question"
+                autocomplete="off"><button class="ic send" aria-label="Send">↑</button></form>
+    </aside>
+    <div id="toast" role="status"></div>
+    <script src="panel.js"></script>
+</body>
+
+</html>
+
+<!-- Displays your existing HTML/CSS/JS interface in an isolated document inside YouTube. -->

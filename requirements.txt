@@ -1,0 +1,13 @@
+fastapi==0.139.2
+uvicorn==0.48.0
+pydantic==2.14.3
+python-dotenv==1.2.4
+langchain-core==1.9.1
+langchain-community==0.4.2
+langchain-openai==1.8.8
+langchain-ollama==1.2.0
+langchain-chroma==1.2.0
+langchain-text-splitters==1.2.0
+chromadb==1.5.9
+youtube-transcript-api==1.2.6
+httpx==0.28.1
