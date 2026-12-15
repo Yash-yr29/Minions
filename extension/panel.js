@@ -5,6 +5,11 @@ const ts = (s) => `<button class="ts" data-s="${s}">${fmt(s)}</button>`;
 
 let now = 135;
 let tt;
+let currentVideoId = null;
+let currentVideoUrl = null;
+let reqSeq = 0;
+const pendingRequests = new Map();
+
 let marks = [
   { s: 252, d: 'Loss explained with the hill analogy' },
   { s: 671, d: 'Backpropagation, step by step' }
@@ -63,24 +68,6 @@ function draw() {
       : '<p class="mu">No moments yet. Use “Save this moment” while you watch.</p>');
 }
 
-const points = [
-  [0, 'What “learning” means'],
-  [252, 'Measuring mistakes with a loss'],
-  [488, 'Gradient descent'],
-  [671, 'Backpropagation'],
-  [945, 'Why learning rate matters']
-];
-
-$('sum').innerHTML =
-  '<h2>Learning is repeated, small corrections</h2><p>The video shows how a network guesses, measures how wrong it was, and nudges its weights to do better.</p><h3>Key takeaways</h3><ul><li>The loss turns “wrong” into a number.</li><li>The gradient points towards the steepest increase, so we step the other way.</li><li>Backpropagation shares the blame across weights.</li></ul><h3>Important moments</h3>' +
-  points.map(([s, d]) => `<div class="row g">${ts(s)}<span>${d}</span></div>`).join('');
-
-const answers = {
-  'Explain it simply': `<h3>Think of walking downhill in fog</h3><p>The network can’t see the best answer, only the slope under its feet.</p><ul><li>Height is how wrong it is ${ts(252)}</li><li>Each step lowers that a little ${ts(488)}</li></ul>`,
-  'What is backpropagation?': `<h3>Tracing the blame backwards</h3><p>It works out how much each weight contributed to the error.</p><ul><li>Starts at the output ${ts(671)}</li><li>Applies the chain rule layer by layer ${ts(760)}</li></ul>`,
-  'Why does learning rate matter?': `<h3>It sets the step size</h3><ul><li>Too large and you overshoot the valley.</li><li>Too small and training crawls.</li></ul><p>The comparison starts at ${ts(945)}.</p>`
-};
-
 let busy = false;
 function bubble(cls) {
   const d = document.createElement('div');
@@ -89,23 +76,81 @@ function bubble(cls) {
   return d;
 }
 
+function createTimestampButton(seconds) {
+  const btn = document.createElement('button');
+  btn.className = 'ts';
+  btn.dataset.s = String(Math.floor(seconds));
+  btn.textContent = fmt(seconds);
+  return btn;
+}
+
+function renderChatAnswer(targetEl, data) {
+  targetEl.textContent = '';
+
+  const pText = document.createElement('p');
+  pText.textContent = (data && data.answer) || 'No answer returned.';
+  targetEl.append(pText);
+}
+
+function renderSummary(targetEl, data) {
+  targetEl.textContent = '';
+
+  const heading = document.createElement('h2');
+  heading.textContent = 'Video Summary';
+  targetEl.append(heading);
+
+  const pText = document.createElement('p');
+  pText.textContent = (data && data.summary) || 'No summary returned.';
+  targetEl.append(pText);
+}
+
+function renderError(targetEl, message) {
+  targetEl.textContent = '';
+  const h = document.createElement('h3');
+  h.textContent = 'Could not complete request';
+  const pErr = document.createElement('p');
+  pErr.className = 'mu';
+  pErr.textContent = message || 'Unexpected error.';
+  targetEl.append(h, pErr);
+}
+
 function ask(q) {
   if (busy || !q.trim()) return;
+  if (!currentVideoId) {
+    toast('Open a YouTube video first');
+    return;
+  }
+
   busy = true;
   const hero = document.querySelector('.hero');
   if (hero) hero.hidden = true;
+
   bubble('u').textContent = q;
   const a = bubble('g');
   a.innerHTML = '<span class="dots" aria-label="Thinking"><i></i><i></i><i></i></span>';
   $('main').scrollTop = 1e6;
-  setTimeout(() => {
-    a.innerHTML = /summar/i.test(q)
-      ? $('sum').innerHTML
-      : answers[q] ||
-        `<h3>A sample answer</h3><p>This prototype isn’t connected to AI yet. A real reply would cite moments like ${ts(488)}.</p>`;
+
+  const requestId = `req_${Date.now()}_${++reqSeq}`;
+  const isSummary = /summar/i.test(q);
+  const op = isSummary ? 'SUMMARY' : 'ASK_AI';
+
+  const timeoutId = setTimeout(() => {
+    const pending = pendingRequests.get(requestId);
+    if (!pending) return;
+    pendingRequests.delete(requestId);
+    console.warn(`[Minions][${requestId}] panel.js timeout waiting for ${op}`);
+    renderError(pending.el, 'Request timed out. Check that the backend is running and reload the extension.');
     busy = false;
-    $('main').scrollTop = a.offsetTop - $('main').offsetTop - 50;
-  }, 1300);
+  }, 95000);
+
+  pendingRequests.set(requestId, { el: a, op, timeoutId });
+  console.log(`[Minions][${requestId}] panel.js -> ${op}`, { videoId: currentVideoId });
+  postToParent(op, {
+    requestId,
+    videoId: currentVideoId,
+    videoUrl: currentVideoUrl,
+    question: q.trim()
+  });
 }
 
 document.addEventListener('click', (e) => {
@@ -116,7 +161,6 @@ document.addEventListener('click', (e) => {
     seek(+d.s);
     toast('Jumped to ' + fmt(+d.s));
   }
-  if (d.add) add(+d.add, points.find((p) => p[0] === +d.add)[1]);
   if (d.del) {
     const [m] = marks.splice(+d.del, 1);
     draw();
@@ -134,6 +178,8 @@ const p = $('panel');
 
 function updateVideoInfo(info) {
   if (!info || typeof info !== 'object') return;
+  currentVideoId = info.videoId || null;
+  currentVideoUrl = info.url || null;
   $('video-title').textContent = info.title || 'YouTube Video';
   $('video-channel').textContent = info.channel || 'YouTube';
   const thumb = $('video-thumb');
@@ -167,6 +213,36 @@ window.addEventListener('message', (event) => {
         $('min').textContent = '−';
       }
       break;
+    case 'API_RESPONSE': {
+      const payload = data.payload;
+      if (!payload || typeof payload.requestId !== 'string') return;
+      const pending = pendingRequests.get(payload.requestId);
+      if (!pending) return;
+      clearTimeout(pending.timeoutId);
+      pendingRequests.delete(payload.requestId);
+      console.log(`[Minions][${payload.requestId}] panel.js <- API_RESPONSE (${pending.op})`);
+      if (pending.op === 'SUMMARY') {
+        renderSummary(pending.el, payload.data);
+      } else {
+        renderChatAnswer(pending.el, payload.data);
+      }
+      busy = false;
+      $('main').scrollTop = pending.el.offsetTop - $('main').offsetTop - 50;
+      break;
+    }
+    case 'API_ERROR': {
+      const payload = data.payload;
+      if (!payload || typeof payload.requestId !== 'string') return;
+      const pending = pendingRequests.get(payload.requestId);
+      if (!pending) return;
+      clearTimeout(pending.timeoutId);
+      pendingRequests.delete(payload.requestId);
+      console.warn(`[Minions][${payload.requestId}] panel.js <- API_ERROR:`, payload.error);
+      renderError(pending.el, payload.error);
+      busy = false;
+      $('main').scrollTop = pending.el.offsetTop - $('main').offsetTop - 50;
+      break;
+    }
     default:
       break;
   }

@@ -4,7 +4,7 @@ from typing import Any, Dict, List, Optional
 
 from dotenv import load_dotenv
 from langchain_core.documents import Document
-from langchain_openai import OpenAI
+from langchain_openai import ChatOpenAI
 
 from embeddings.embed_model import get_embedding_model
 from ingestion.YT import extract_video_id, load_youtube_documents
@@ -36,10 +36,11 @@ class RAGService:
         self.max_batch_chars = max_batch_chars
         self.embedding_model = get_embedding_model()
         self.vectorstore = create_vectorstore(self.embedding_model)
-        self.llm = OpenAI(
+        self.llm = ChatOpenAI(
             model="openrouter/auto",
             base_url="https://openrouter.ai/api/v1",
             api_key=api_key,
+            max_tokens=1200,
         )
 
     def check_health(self) -> bool:
@@ -131,7 +132,8 @@ class RAGService:
             f"Transcript excerpts:\n{chr(10).join(context_blocks)}\n\n"
             f"Question: {clean_q}\nAnswer:"
         )
-        answer = str(self.llm.invoke(prompt)).strip()
+        response = self.llm.invoke(prompt)
+        answer = (response.content if hasattr(response, "content") else str(response)).strip()
 
         return {
             "video_id": clean_id,
@@ -203,7 +205,13 @@ class RAGService:
                 "using only the provided text:\n\n"
                 f"{batch_text}\n\nSection summary:"
             )
-            intermediate_summaries.append(str(self.llm.invoke(map_prompt)).strip())
+            map_resp = self.llm.invoke(map_prompt)
+            part = (map_resp.content if hasattr(map_resp, "content") else str(map_resp)).strip()
+            if part:
+                intermediate_summaries.append(part)
+
+        if not intermediate_summaries:
+            raise ServiceUnavailableError("LLM returned an empty summary. Please try again.")
 
         if len(intermediate_summaries) == 1:
             final_summary = intermediate_summaries[0]
@@ -214,7 +222,12 @@ class RAGService:
                 + "\n\n".join(intermediate_summaries)
                 + "\n\nFinal summary:"
             )
-            final_summary = str(self.llm.invoke(reduce_prompt)).strip()
+            reduce_resp = self.llm.invoke(reduce_prompt)
+            final_summary = (
+                reduce_resp.content if hasattr(reduce_resp, "content") else str(reduce_resp)
+            ).strip()
+            if not final_summary:
+                final_summary = "\n\n".join(intermediate_summaries)
 
         # Ground key moments directly in actual sorted source chunks
         step = max(1, len(chunks) // 5)

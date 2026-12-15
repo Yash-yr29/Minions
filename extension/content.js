@@ -5,8 +5,10 @@
   const PANEL_URL = chrome.runtime.getURL('panel.html');
 
   let iframe = null;
+  let iframeLoaded = false;
   let isOpen = false;
   let lastVideoId = null;
+  const pendingPanelMessages = [];
 
   function getVideoId(urlStr) {
     try {
@@ -30,14 +32,12 @@
     const selectors = [
       'h1.ytd-watch-metadata yt-formatted-string',
       'h1.ytd-video-primary-info-renderer yt-formatted-string',
-      '#title h1 yt-formatted-string',
-      'meta[name="title"]'
+      '#title h1 yt-formatted-string'
     ];
     for (const sel of selectors) {
       const el = document.querySelector(sel);
-      if (el) {
-        const text = sel.startsWith('meta') ? el.getAttribute('content') : el.textContent;
-        if (text && text.trim()) return text.trim();
+      if (el && el.textContent && el.textContent.trim()) {
+        return el.textContent.trim();
       }
     }
     return document.title.replace(/\s*-\s*YouTube\s*$/, '').trim() || 'YouTube Video';
@@ -69,7 +69,26 @@
 
   function postToPanel(message) {
     if (!iframe || !iframe.contentWindow) return;
-    iframe.contentWindow.postMessage(message, EXTENSION_ORIGIN);
+    if (!iframeLoaded) {
+      pendingPanelMessages.push(message);
+      return;
+    }
+    try {
+      iframe.contentWindow.postMessage(message, EXTENSION_ORIGIN);
+    } catch (err) {
+      console.warn('[Minions] postToPanel failed:', err);
+    }
+  }
+
+  function flushPendingPanelMessages() {
+    while (pendingPanelMessages.length && iframe && iframe.contentWindow && iframeLoaded) {
+      const msg = pendingPanelMessages.shift();
+      try {
+        iframe.contentWindow.postMessage(msg, EXTENSION_ORIGIN);
+      } catch (err) {
+        console.warn('[Minions] flush postToPanel failed:', err);
+      }
+    }
   }
 
   function ensureIframe() {
@@ -101,6 +120,8 @@
     });
 
     frame.addEventListener('load', () => {
+      iframeLoaded = true;
+      flushPendingPanelMessages();
       postToPanel({ type: 'VIDEO_INFO', payload: collectVideoInfo() });
       postToPanel({ type: 'PANEL_STATE', payload: { open: isOpen } });
     });
@@ -155,6 +176,10 @@
   window.addEventListener('message', (event) => {
     if (!iframe || event.source !== iframe.contentWindow) return;
     if (event.origin !== EXTENSION_ORIGIN) return;
+    if (!iframeLoaded) {
+      iframeLoaded = true;
+      flushPendingPanelMessages();
+    }
 
     const data = event.data;
     if (!data || typeof data !== 'object' || typeof data.type !== 'string') return;
@@ -174,6 +199,73 @@
       case 'REQUEST_VIDEO_INFO':
         postToPanel({ type: 'VIDEO_INFO', payload: collectVideoInfo() });
         break;
+      case 'ASK_AI':
+      case 'SUMMARY': {
+        const reqPayload = data.payload;
+        if (!reqPayload || typeof reqPayload !== 'object' || typeof reqPayload.requestId !== 'string') {
+          return;
+        }
+        const requestId = reqPayload.requestId;
+        const op = data.type;
+        console.log(`[Minions][${requestId}] content.js <- ${op}, opening port to background`);
+
+        let settled = false;
+        const port = chrome.runtime.connect({ name: 'minions-api' });
+
+        port.onMessage.addListener((msg) => {
+          if (!msg || msg.requestId !== requestId) return;
+          if (msg.type === 'PING') return;
+          if (msg.type !== 'RESULT') return;
+
+          settled = true;
+          try {
+            port.disconnect();
+          } catch (_) {}
+
+          if (!msg.ok) {
+            console.warn(`[Minions][${requestId}] content.js <- API_ERROR:`, msg.error);
+            postToPanel({
+              type: 'API_ERROR',
+              payload: {
+                requestId,
+                op,
+                error: msg.error || 'Backend request failed.'
+              }
+            });
+            return;
+          }
+
+          console.log(`[Minions][${requestId}] content.js -> API_RESPONSE to panel`);
+          postToPanel({
+            type: 'API_RESPONSE',
+            payload: {
+              requestId,
+              op,
+              data: msg.data
+            }
+          });
+        });
+
+        port.onDisconnect.addListener(() => {
+          if (settled) return;
+          settled = true;
+          const errMsg =
+            (chrome.runtime.lastError && chrome.runtime.lastError.message) ||
+            'Connection to background worker closed.';
+          console.warn(`[Minions][${requestId}] content.js port disconnected:`, errMsg);
+          postToPanel({
+            type: 'API_ERROR',
+            payload: {
+              requestId,
+              op,
+              error: errMsg
+            }
+          });
+        });
+
+        port.postMessage({ type: op, payload: reqPayload });
+        break;
+      }
       default:
         break;
     }
@@ -187,18 +279,20 @@
     }
   });
 
+  function pushVideoInfo() {
+    postToPanel({ type: 'VIDEO_INFO', payload: collectVideoInfo() });
+  }
+
   function notifyIfVideoChanged() {
     const currentId = getVideoId(window.location.href);
     if (currentId !== lastVideoId) {
       lastVideoId = currentId;
-      // Delay slightly so YouTube finishes updating DOM title/metadata
-      setTimeout(() => {
-        postToPanel({ type: 'VIDEO_INFO', payload: collectVideoInfo() });
-      }, 450);
+      setTimeout(pushVideoInfo, 450);
     }
   }
 
   window.addEventListener('yt-navigate-finish', notifyIfVideoChanged);
+  window.addEventListener('yt-page-data-updated', () => setTimeout(pushVideoInfo, 250));
   window.addEventListener('popstate', notifyIfVideoChanged);
   lastVideoId = getVideoId(window.location.href);
 })();
