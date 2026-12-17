@@ -31,18 +31,22 @@ chrome.action.onClicked.addListener(async (tab) => {
   }
 });
 
-async function callBackend(path, body, requestId) {
+async function callBackend(path, body, requestId, method = 'POST') {
   const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), 90000);
-  console.log(`[Minions][${requestId}] background -> POST ${API_BASE}${path}`);
+  const timeoutId = setTimeout(() => controller.abort(), 300000);
+  console.log(`[Minions][${requestId}] background -> ${method} ${API_BASE}${path}`);
 
   try {
-    const res = await fetch(`${API_BASE}${path}`, {
-      method: 'POST',
+    const options = {
+      method,
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
       signal: controller.signal
-    });
+    };
+    if (method !== 'GET' && body !== null && body !== undefined) {
+      options.body = JSON.stringify(body);
+    }
+
+    const res = await fetch(`${API_BASE}${path}`, options);
     console.log(`[Minions][${requestId}] background <- HTTP ${res.status} ${path}`);
 
     let data = null;
@@ -62,7 +66,7 @@ async function callBackend(path, body, requestId) {
     return data;
   } catch (err) {
     if (err.name === 'AbortError') {
-      throw new Error('Request timed out after 90s waiting for backend.');
+      throw new Error('Request timed out after 300s (5 min) waiting for backend.');
     }
     throw err;
   } finally {
@@ -70,7 +74,75 @@ async function callBackend(path, body, requestId) {
   }
 }
 
-async function handleApiMessage(message) {
+async function streamChatBackend(body, requestId, onToken) {
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), 300000);
+  console.log(`[Minions][${requestId}] background -> POST ${API_BASE}/api/v1/chat/stream`);
+
+  try {
+    const res = await fetch(`${API_BASE}/api/v1/chat/stream`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+      signal: controller.signal
+    });
+
+    if (!res.ok) {
+      let data = null;
+      try {
+        data = await res.json();
+      } catch (_) {}
+      const detail = (data && data.detail) || `Backend error (${res.status})`;
+      const err = new Error(detail);
+      err.status = res.status;
+      throw err;
+    }
+
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    let finalData = null;
+
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+
+      const parts = buffer.split('\n\n');
+      buffer = parts.pop() || '';
+      for (const part of parts) {
+        const line = part
+          .split('\n')
+          .find((l) => l.startsWith('data: '));
+        if (!line) continue;
+        const evt = JSON.parse(line.slice(6));
+        if (evt.type === 'token' && evt.text) {
+          onToken(evt.text);
+        } else if (evt.type === 'done') {
+          finalData = evt;
+        } else if (evt.type === 'error') {
+          const err = new Error(evt.detail || 'Stream error');
+          err.status = evt.status || 500;
+          throw err;
+        }
+      }
+    }
+
+    if (!finalData) {
+      throw new Error('Stream ended without final response.');
+    }
+    return finalData;
+  } catch (err) {
+    if (err.name === 'AbortError') {
+      throw new Error('Request timed out after 300s (5 min) waiting for backend.');
+    }
+    throw err;
+  } finally {
+    clearTimeout(timeoutId);
+  }
+}
+
+async function handleApiMessage(message, onToken) {
   const { type, payload } = message;
   if (!payload || typeof payload !== 'object') {
     throw new Error('Invalid request payload.');
@@ -91,28 +163,20 @@ async function handleApiMessage(message) {
     if (typeof payload.question !== 'string' || !payload.question.trim()) {
       throw new Error('Question cannot be empty.');
     }
+    const chatBody = {
+      video_id: payload.videoId.trim(),
+      question: payload.question.trim(),
+      top_k: 4
+    };
+    if (typeof payload.sessionId === 'string' && payload.sessionId.trim()) {
+      chatBody.session_id = payload.sessionId.trim();
+    }
     try {
-      return await callBackend(
-        '/api/v1/chat',
-        {
-          video_id: payload.videoId.trim(),
-          question: payload.question.trim(),
-          top_k: 4
-        },
-        requestId
-      );
+      return await streamChatBackend(chatBody, requestId, onToken || (() => {}));
     } catch (err) {
       if (err.status === 404 && typeof payload.videoUrl === 'string' && payload.videoUrl.trim()) {
         await callBackend('/api/v1/videos/ingest', { video_url: payload.videoUrl.trim() }, requestId);
-        return callBackend(
-          '/api/v1/chat',
-          {
-            video_id: payload.videoId.trim(),
-            question: payload.question.trim(),
-            top_k: 4
-          },
-          requestId
-        );
+        return streamChatBackend(chatBody, requestId, onToken || (() => {}));
       }
       throw err;
     }
@@ -133,6 +197,18 @@ async function handleApiMessage(message) {
     }
   }
 
+  if (type === 'LOAD_HISTORY') {
+    if (typeof payload.sessionId !== 'string' || !payload.sessionId.trim()) {
+      throw new Error('sessionId is required.');
+    }
+    if (typeof payload.videoId !== 'string' || !payload.videoId.trim()) {
+      throw new Error('videoId is required.');
+    }
+    const sid = encodeURIComponent(payload.sessionId.trim());
+    const vid = encodeURIComponent(payload.videoId.trim());
+    return callBackend(`/api/v1/conversations/${sid}?video_id=${vid}`, null, requestId, 'GET');
+  }
+
   throw new Error(`Unsupported operation: ${type}`);
 }
 
@@ -141,7 +217,7 @@ chrome.runtime.onConnect.addListener((port) => {
 
   port.onMessage.addListener((message) => {
     if (!message || typeof message.type !== 'string') return;
-    if (!['INGEST_VIDEO', 'ASK_AI', 'SUMMARY'].includes(message.type)) return;
+    if (!['INGEST_VIDEO', 'ASK_AI', 'SUMMARY', 'LOAD_HISTORY'].includes(message.type)) return;
 
     const requestId = (message.payload && message.payload.requestId) || 'no-id';
     let disconnected = false;
@@ -161,7 +237,12 @@ chrome.runtime.onConnect.addListener((port) => {
       }
     }, 15000);
 
-    handleApiMessage(message)
+    handleApiMessage(message, (tokenText) => {
+      if (disconnected) return;
+      try {
+        port.postMessage({ type: 'STREAM_CHUNK', requestId, text: tokenText });
+      } catch (_) {}
+    })
       .then((data) => {
         clearInterval(keepAlive);
         if (disconnected) return;

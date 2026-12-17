@@ -7,8 +7,35 @@ let now = 135;
 let tt;
 let currentVideoId = null;
 let currentVideoUrl = null;
+let currentSessionId = null;
+let loadedHistoryKey = null;
 let reqSeq = 0;
 const pendingRequests = new Map();
+
+function getOrCreateSessionId(videoId) {
+  if (!videoId) return null;
+  const key = `minions_session_${videoId}`;
+  try {
+    let sid = localStorage.getItem(key);
+    if (!sid) {
+      sid =
+        typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+          ? crypto.randomUUID()
+          : `sess_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+      localStorage.setItem(key, sid);
+    }
+    return sid;
+  } catch (_) {
+    return `sess_${videoId}`;
+  }
+}
+
+function saveSessionId(videoId, sessionId) {
+  if (!videoId || !sessionId) return;
+  try {
+    localStorage.setItem(`minions_session_${videoId}`, sessionId);
+  } catch (_) {}
+}
 
 let marks = [
   { s: 252, d: 'Loss explained with the hill analogy' },
@@ -84,12 +111,71 @@ function createTimestampButton(seconds) {
   return btn;
 }
 
+function appendInlineFormatted(parent, text) {
+  // Safely parse **bold** and `inline code` without innerHTML
+  const tokenRe = /(\*\*[^*]+\*\*|`[^`]+`)/g;
+  let lastIndex = 0;
+  let match;
+
+  while ((match = tokenRe.exec(text)) !== null) {
+    if (match.index > lastIndex) {
+      parent.append(document.createTextNode(text.slice(lastIndex, match.index)));
+    }
+    const token = match[0];
+    if (token.startsWith('**') && token.endsWith('**')) {
+      const strong = document.createElement('strong');
+      strong.textContent = token.slice(2, -2);
+      parent.append(strong);
+    } else if (token.startsWith('`') && token.endsWith('`')) {
+      const code = document.createElement('code');
+      code.textContent = token.slice(1, -1);
+      code.style.padding = '1px 5px';
+      code.style.borderRadius = '5px';
+      code.style.background = 'rgba(123,92,240,.12)';
+      code.style.fontFamily = 'ui-monospace, SFMono-Regular, Menlo, monospace';
+      code.style.fontSize = '12px';
+      parent.append(code);
+    }
+    lastIndex = tokenRe.lastIndex;
+  }
+
+  if (lastIndex < text.length) {
+    parent.append(document.createTextNode(text.slice(lastIndex)));
+  }
+}
+
+function renderFormattedText(targetEl, text) {
+  const lines = String(text || '').split(/\r?\n/);
+  let currentList = null;
+
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line) {
+      currentList = null;
+      continue;
+    }
+
+    const bulletMatch = line.match(/^[-*•]\s+(.*)$/);
+    if (bulletMatch) {
+      if (!currentList) {
+        currentList = document.createElement('ul');
+        targetEl.append(currentList);
+      }
+      const li = document.createElement('li');
+      appendInlineFormatted(li, bulletMatch[1]);
+      currentList.append(li);
+    } else {
+      currentList = null;
+      const p = document.createElement('p');
+      appendInlineFormatted(p, line);
+      targetEl.append(p);
+    }
+  }
+}
+
 function renderChatAnswer(targetEl, data) {
   targetEl.textContent = '';
-
-  const pText = document.createElement('p');
-  pText.textContent = (data && data.answer) || 'No answer returned.';
-  targetEl.append(pText);
+  renderFormattedText(targetEl, (data && data.answer) || 'No answer returned.');
 }
 
 function renderSummary(targetEl, data) {
@@ -99,9 +185,7 @@ function renderSummary(targetEl, data) {
   heading.textContent = 'Video Summary';
   targetEl.append(heading);
 
-  const pText = document.createElement('p');
-  pText.textContent = (data && data.summary) || 'No summary returned.';
-  targetEl.append(pText);
+  renderFormattedText(targetEl, (data && data.summary) || 'No summary returned.');
 }
 
 function renderError(targetEl, message) {
@@ -133,6 +217,9 @@ function ask(q) {
   const requestId = `req_${Date.now()}_${++reqSeq}`;
   const isSummary = /summar/i.test(q);
   const op = isSummary ? 'SUMMARY' : 'ASK_AI';
+  if (!currentSessionId) {
+    currentSessionId = getOrCreateSessionId(currentVideoId);
+  }
 
   const timeoutId = setTimeout(() => {
     const pending = pendingRequests.get(requestId);
@@ -141,12 +228,16 @@ function ask(q) {
     console.warn(`[Minions][${requestId}] panel.js timeout waiting for ${op}`);
     renderError(pending.el, 'Request timed out. Check that the backend is running and reload the extension.');
     busy = false;
-  }, 95000);
+  }, 310000);
 
-  pendingRequests.set(requestId, { el: a, op, timeoutId });
-  console.log(`[Minions][${requestId}] panel.js -> ${op}`, { videoId: currentVideoId });
+  pendingRequests.set(requestId, { el: a, op, timeoutId, streamText: '' });
+  console.log(`[Minions][${requestId}] panel.js -> ${op}`, {
+    videoId: currentVideoId,
+    sessionId: currentSessionId
+  });
   postToParent(op, {
     requestId,
+    sessionId: currentSessionId,
     videoId: currentVideoId,
     videoUrl: currentVideoUrl,
     question: q.trim()
@@ -176,10 +267,62 @@ $('form').onsubmit = (e) => {
 
 const p = $('panel');
 
+function clearChatMessages() {
+  const chat = $('chat');
+  const hero = chat.querySelector('.hero');
+  chat.textContent = '';
+  if (hero) {
+    hero.hidden = false;
+    chat.append(hero);
+  }
+}
+
+function restoreConversationMessages(messages) {
+  if (!Array.isArray(messages) || !messages.length) return;
+  clearChatMessages();
+  const hero = document.querySelector('.hero');
+  if (hero) hero.hidden = true;
+
+  for (const m of messages) {
+    if (!m || typeof m.content !== 'string') continue;
+    if (m.role === 'user') {
+      bubble('u').textContent = m.content;
+    } else if (m.role === 'assistant') {
+      const a = bubble('g');
+      renderChatAnswer(a, { answer: m.content });
+    }
+  }
+  $('main').scrollTop = 1e6;
+}
+
+function requestHistoryForVideo(videoId, sessionId) {
+  if (!videoId || !sessionId) return;
+  const key = `${videoId}:${sessionId}`;
+  if (loadedHistoryKey === key) return;
+  loadedHistoryKey = key;
+
+  const requestId = `req_${Date.now()}_${++reqSeq}`;
+  pendingRequests.set(requestId, { op: 'LOAD_HISTORY', videoId, sessionId });
+  postToParent('LOAD_HISTORY', { requestId, videoId, sessionId });
+}
+
 function updateVideoInfo(info) {
   if (!info || typeof info !== 'object') return;
-  currentVideoId = info.videoId || null;
+  const nextVideoId = info.videoId || null;
+  const videoChanged = nextVideoId !== currentVideoId;
+
+  currentVideoId = nextVideoId;
   currentVideoUrl = info.url || null;
+
+  if (videoChanged) {
+    busy = false;
+    clearChatMessages();
+    currentSessionId = currentVideoId ? getOrCreateSessionId(currentVideoId) : null;
+    if (currentVideoId && currentSessionId) {
+      requestHistoryForVideo(currentVideoId, currentSessionId);
+    }
+  }
+
   $('video-title').textContent = info.title || 'YouTube Video';
   $('video-channel').textContent = info.channel || 'YouTube';
   const thumb = $('video-thumb');
@@ -213,14 +356,38 @@ window.addEventListener('message', (event) => {
         $('min').textContent = '−';
       }
       break;
+    case 'API_STREAM': {
+      const payload = data.payload;
+      if (!payload || typeof payload.requestId !== 'string') return;
+      const pending = pendingRequests.get(payload.requestId);
+      if (!pending) return;
+      pending.streamText = (pending.streamText || '') + (payload.text || '');
+      pending.el.textContent = '';
+      renderFormattedText(pending.el, pending.streamText);
+      $('main').scrollTop = 1e6;
+      break;
+    }
     case 'API_RESPONSE': {
       const payload = data.payload;
       if (!payload || typeof payload.requestId !== 'string') return;
       const pending = pendingRequests.get(payload.requestId);
       if (!pending) return;
-      clearTimeout(pending.timeoutId);
+      if (pending.timeoutId) clearTimeout(pending.timeoutId);
       pendingRequests.delete(payload.requestId);
       console.log(`[Minions][${payload.requestId}] panel.js <- API_RESPONSE (${pending.op})`);
+
+      if (pending.op === 'LOAD_HISTORY') {
+        if (payload.data && payload.data.video_id === currentVideoId) {
+          restoreConversationMessages(payload.data.messages);
+        }
+        break;
+      }
+
+      if (payload.data && payload.data.session_id && currentVideoId) {
+        currentSessionId = payload.data.session_id;
+        saveSessionId(currentVideoId, currentSessionId);
+      }
+
       if (pending.op === 'SUMMARY') {
         renderSummary(pending.el, payload.data);
       } else {
@@ -235,9 +402,13 @@ window.addEventListener('message', (event) => {
       if (!payload || typeof payload.requestId !== 'string') return;
       const pending = pendingRequests.get(payload.requestId);
       if (!pending) return;
-      clearTimeout(pending.timeoutId);
+      if (pending.timeoutId) clearTimeout(pending.timeoutId);
       pendingRequests.delete(payload.requestId);
       console.warn(`[Minions][${payload.requestId}] panel.js <- API_ERROR:`, payload.error);
+      if (pending.op === 'LOAD_HISTORY') {
+        // Gracefully ignore history load errors so user can still chat
+        break;
+      }
       renderError(pending.el, payload.error);
       busy = false;
       $('main').scrollTop = pending.el.offsetTop - $('main').offsetTop - 50;

@@ -22,3 +22,7 @@ cache/
 Thumbs.db
 .vscode/
 .idea/
+
+# Local prototype & scratch test files
+test_embedding.py
+minions-code.html

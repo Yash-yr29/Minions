@@ -200,7 +200,8 @@
         postToPanel({ type: 'VIDEO_INFO', payload: collectVideoInfo() });
         break;
       case 'ASK_AI':
-      case 'SUMMARY': {
+      case 'SUMMARY':
+      case 'LOAD_HISTORY': {
         const reqPayload = data.payload;
         if (!reqPayload || typeof reqPayload !== 'object' || typeof reqPayload.requestId !== 'string') {
           return;
@@ -215,6 +216,13 @@
         port.onMessage.addListener((msg) => {
           if (!msg || msg.requestId !== requestId) return;
           if (msg.type === 'PING') return;
+          if (msg.type === 'STREAM_CHUNK') {
+            postToPanel({
+              type: 'API_STREAM',
+              payload: { requestId, op, text: msg.text || '' }
+            });
+            return;
+          }
           if (msg.type !== 'RESULT') return;
 
           settled = true;
