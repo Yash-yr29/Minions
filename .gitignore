@@ -1,6 +1,7 @@
 # Environment & secrets
 .env
 .env.*
+!.env.example
 
 # Python bytecode & caches
 __pycache__/
@@ -13,9 +14,10 @@ venv/
 .venv/
 env/
 
-# Local vector database & transcript cache
+# Local vector database, conversation memory & transcript cache
 chroma_db/
 cache/
+backend/data/
 
 # OS & editor files
 .DS_Store

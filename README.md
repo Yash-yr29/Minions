@@ -58,6 +58,10 @@ Watching long technical lectures, tutorials, and conference talks on YouTube mak
 - **Real-Time SSE Streaming**: Streams tokens from `POST /api/v1/chat/stream` through a long-lived Manifest V3 Port into the panel UI with safe DOM rendering (`**bold**`, `` `inline code` ``, and bullet lists).
 - **Hierarchical Batched Summarization**: Summarizes short and multi-hour transcripts via map-reduce batching (`POST /api/v1/summary`) with grounded key moments.
 - **Security & Reliability Guardrails**: Strict Pydantic input validation, `SystemMessage`/`HumanMessage` untrusted-transcript isolation, per-`video_id` ingestion locks, summary batch caps, and sliding-window rate limiting.
+- **SQLite Summary Cache**: Caches generated summaries and key moments per `video_id` in `backend/data/conversations.db` so repeat summaries return instantaneously with zero extra LLM calls.
+- **In-Memory BM25 Corpus Cache**: Caches tokenized per-video chunk corpora in `HybridRetriever` (invalidated automatically when new chunks are ingested).
+- **Request Cancellation on Video Switch**: Aborts in-flight backend `fetch()` requests immediately when navigating to a different YouTube video.
+- **GitHub Actions CI**: Automated syntax checks (`py_compile`, `node --check`), `manifest.json` check, `pytest`, and offline evaluation in `.github/workflows/ci.yml`.
 
 ### Planned
 - Automatic clickable inline timestamp chips (`[MM:SS]`) parsed from streamed prose.
@@ -203,14 +207,17 @@ Interactive Swagger documentation is available at `http://127.0.0.1:8000/docs`.
 
 ## Environment Variables
 
-Create a `.env` file at the project root with your OpenRouter API key (note: no `.env.example` file is currently in the repository):
+Copy `.env.example` to `.env` at the project root and add your OpenRouter API key:
 
 ```env
 OPENROUTER_API_KEY=your_api_key_here
+# Optional: override the default OpenRouter model (e.g. a specific :free model)
+OPENROUTER_MODEL=openrouter/auto
 ```
 
 - `OPENROUTER_API_KEY` is required by `RAGService` in `backend/rag_service.py` and `main.py` to authenticate requests to `https://openrouter.ai/api/v1`.
-- Never commit `.env` to version control (already excluded in `.gitignore`).
+- `OPENROUTER_MODEL` is optional (defaults to `openrouter/auto`).
+- Never commit `.env` or `backend/data/` to version control (both are excluded in `.gitignore`).
 
 ---
 
@@ -388,11 +395,33 @@ Automated tests live in [tests/test_minions.py](file:///d:/LEARNING/RAG/5.RAGGGG
 python -m pytest tests/test_minions.py -v
 ```
 
-**Covered in `tests/test_minions.py` (4/4 passing in mocked runs):**
-- Pure-Python BM25 and `HybridRetriever` RRF ranking.
+**Covered in `tests/test_minions.py` (9/9 passing in mocked runs):**
+- Pure-Python BM25, `HybridRetriever` RRF ranking, and in-memory corpus caching + invalidation.
 - Schema validation (`422` on oversized questions, invalid `video_id`, non-YouTube URLs).
-- `QueryRouter`, cross-video `400` isolation, `SystemMessage`/`HumanMessage` separation, and `/api/v1/chat/stream` SSE event flow.
+- `extract_video_id()` support for `/watch?v=`, `youtu.be/`, and `/shorts/`.
+- Word-boundary chunk overlap and strictly advancing `start_time` timestamps across chunks.
+- `QueryRouter`, `video_title` opener resolution (`"what is it ??"` → `VIDEO_ONLY`), cross-video `400` isolation, `SystemMessage`/`HumanMessage` separation, and `/api/v1/chat/stream` SSE flow.
+- SQLite summary caching (0 LLM calls on repeat summary requests) and `402` credit-limit mapping on `/api/v1/chat`.
 - Concurrent same-video ingestion deduplication, `max_map_batches` rejection, `429` rate limiting, and `/health` exemption.
+
+### Evaluation Benchmark
+
+Run the offline benchmark ([eval/evaluate_rag.py](eval/evaluate_rag.py)) to measure deterministic query routing, Hybrid Retrieval vs. simulated Semantic-only misses, and real cached transcript chunking/BM25 latency (when `cache/transcripts/` is present locally):
+
+```powershell
+python eval/evaluate_rag.py
+```
+
+| Metric | Observed Result |
+| :--- | :--- |
+| **Query Router Accuracy** (deterministic, incl. typos & `video_title`) | `7/7 (100%)` in `0.51 ms` |
+| **Synthetic Semantic-Only Hit@2** (simulated exact-term misses) | `0/3 (0%)` |
+| **Hybrid (BM25 + RRF + Rerank) Hit@2** (synthetic corpus) | `3/3 (100%)` in `0.46 ms` |
+| **Real Cached Transcript** (`arGk5brPQm8_en-hi.json`) | `39` chunks, `monotonic=True`, `39/39` distinct `start_time` values, BM25 `8.57 ms` |
+
+### Demo
+
+> *Add your 20–30s screen recording GIF or YouTube screenshot here (`![Minions Demo](docs/demo.gif)`).*
 
 **Manual End-to-End Verification:**
 1. Start Ollama and FastAPI (`python -m uvicorn backend.app:app --host 127.0.0.1 --port 8000 --reload`).
@@ -426,4 +455,4 @@ Contributions are welcome via pull requests:
 2. Run `python -m pytest tests/test_minions.py -v` before submitting changes.
 3. Keep `.env`, `chroma_db/`, and `cache/` uncommitted.
 
-**License**: No license file has been added to this repository yet; all rights remain unspecified until a `LICENSE` file is chosen.
+**License**: Licensed under the [MIT License](LICENSE).

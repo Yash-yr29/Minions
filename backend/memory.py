@@ -79,6 +79,16 @@ class ConversationStore:
                 ON messages (session_id, message_id)
                 """
             )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS summaries (
+                    video_id TEXT PRIMARY KEY,
+                    summary TEXT NOT NULL,
+                    key_moments_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                )
+                """
+            )
 
     def ensure_session(self, session_id: Optional[str], video_id: str) -> str:
         clean_video_id = video_id.strip()
@@ -244,4 +254,48 @@ class ConversationStore:
                 WHERE session_id = ?
                 """,
                 (now, clean_session),
+            )
+
+    def get_summary(self, video_id: str) -> Optional[Dict[str, Any]]:
+        clean_video = video_id.strip()
+        if not clean_video:
+            return None
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT video_id, summary, key_moments_json
+                FROM summaries
+                WHERE video_id = ?
+                """,
+                (clean_video,),
+            ).fetchone()
+
+        if row is None:
+            return None
+        try:
+            key_moments = json.loads(row["key_moments_json"]) if row["key_moments_json"] else []
+        except Exception:
+            key_moments = []
+        return {
+            "video_id": row["video_id"],
+            "summary": row["summary"],
+            "key_moments": key_moments,
+        }
+
+    def save_summary(
+        self,
+        video_id: str,
+        summary: str,
+        key_moments: List[Dict[str, Any]],
+    ) -> None:
+        clean_video = video_id.strip()
+        now = _utc_now_iso()
+        moments_json = json.dumps(key_moments or [])
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO summaries (video_id, summary, key_moments_json, created_at)
+                VALUES (?, ?, ?, ?)
+                """,
+                (clean_video, summary, moments_json, now),
             )

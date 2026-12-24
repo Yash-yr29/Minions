@@ -1,0 +1,48 @@
+name: Minions CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pytest
+
+      - name: Validate Python syntax
+        run: python -m py_compile backend/__init__.py backend/app.py backend/memory.py backend/rag_service.py backend/retriever.py backend/router.py backend/schemas.py embeddings/embed_model.py ingestion/YT.py ingestion/cache.py ingestion/chunker.py vectorstore/chroma_store.py vectorstore/document_ids.py
+
+      - name: Validate Chrome extension JavaScript syntax
+        run: |
+          node --check extension/background.js
+          node --check extension/content.js
+          node --check extension/panel.js
+
+      - name: Validate manifest.json
+        run: python -c "import json; m=json.load(open('extension/manifest.json')); assert m['manifest_version']==3"
+
+      - name: Run pytest suite
+        run: python -m pytest tests/test_minions.py -v
+
+      - name: Run offline evaluation benchmark
+        run: python eval/evaluate_rag.py

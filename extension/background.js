@@ -31,16 +31,45 @@ chrome.action.onClicked.addListener(async (tab) => {
   }
 });
 
-async function callBackend(path, body, requestId, method = 'POST') {
+function createLinkedController(externalSignal, timeoutMs) {
   const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), 300000);
+  let timedOut = false;
+
+  const onExternalAbort = () => controller.abort();
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      controller.abort();
+    } else {
+      externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+  }
+
+  const timeoutId = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
+
+  return {
+    signal: controller.signal,
+    didTimeout: () => timedOut,
+    cleanup: () => {
+      clearTimeout(timeoutId);
+      if (externalSignal) {
+        externalSignal.removeEventListener('abort', onExternalAbort);
+      }
+    }
+  };
+}
+
+async function callBackend(path, body, requestId, method = 'POST', externalSignal = null) {
+  const linked = createLinkedController(externalSignal, 300000);
   console.log(`[Minions][${requestId}] background -> ${method} ${API_BASE}${path}`);
 
   try {
     const options = {
       method,
       headers: { 'Content-Type': 'application/json' },
-      signal: controller.signal
+      signal: linked.signal
     };
     if (method !== 'GET' && body !== null && body !== undefined) {
       options.body = JSON.stringify(body);
@@ -66,17 +95,21 @@ async function callBackend(path, body, requestId, method = 'POST') {
     return data;
   } catch (err) {
     if (err.name === 'AbortError') {
-      throw new Error('Request timed out after 300s (5 min) waiting for backend.');
+      if (linked.didTimeout()) {
+        throw new Error('Request timed out after 300s (5 min) waiting for backend.');
+      }
+      const cancelErr = new Error('Request canceled because you switched videos.');
+      cancelErr.canceled = true;
+      throw cancelErr;
     }
     throw err;
   } finally {
-    clearTimeout(timeoutId);
+    linked.cleanup();
   }
 }
 
-async function streamChatBackend(body, requestId, onToken) {
-  const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), 300000);
+async function streamChatBackend(body, requestId, onToken, externalSignal = null) {
+  const linked = createLinkedController(externalSignal, 300000);
   console.log(`[Minions][${requestId}] background -> POST ${API_BASE}/api/v1/chat/stream`);
 
   try {
@@ -84,7 +117,7 @@ async function streamChatBackend(body, requestId, onToken) {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
-      signal: controller.signal
+      signal: linked.signal
     });
 
     if (!res.ok) {
@@ -134,15 +167,20 @@ async function streamChatBackend(body, requestId, onToken) {
     return finalData;
   } catch (err) {
     if (err.name === 'AbortError') {
-      throw new Error('Request timed out after 300s (5 min) waiting for backend.');
+      if (linked.didTimeout()) {
+        throw new Error('Request timed out after 300s (5 min) waiting for backend.');
+      }
+      const cancelErr = new Error('Request canceled because you switched videos.');
+      cancelErr.canceled = true;
+      throw cancelErr;
     }
     throw err;
   } finally {
-    clearTimeout(timeoutId);
+    linked.cleanup();
   }
 }
 
-async function handleApiMessage(message, onToken) {
+async function handleApiMessage(message, onToken, externalSignal = null) {
   const { type, payload } = message;
   if (!payload || typeof payload !== 'object') {
     throw new Error('Invalid request payload.');
@@ -153,7 +191,13 @@ async function handleApiMessage(message, onToken) {
     if (typeof payload.videoUrl !== 'string' || !payload.videoUrl.trim()) {
       throw new Error('videoUrl is required.');
     }
-    return callBackend('/api/v1/videos/ingest', { video_url: payload.videoUrl.trim() }, requestId);
+    return callBackend(
+      '/api/v1/videos/ingest',
+      { video_url: payload.videoUrl.trim() },
+      requestId,
+      'POST',
+      externalSignal
+    );
   }
 
   if (type === 'ASK_AI') {
@@ -171,12 +215,22 @@ async function handleApiMessage(message, onToken) {
     if (typeof payload.sessionId === 'string' && payload.sessionId.trim()) {
       chatBody.session_id = payload.sessionId.trim();
     }
+    if (typeof payload.videoTitle === 'string' && payload.videoTitle.trim()) {
+      chatBody.video_title = payload.videoTitle.trim().slice(0, 300);
+    }
     try {
-      return await streamChatBackend(chatBody, requestId, onToken || (() => {}));
+      return await streamChatBackend(chatBody, requestId, onToken || (() => {}), externalSignal);
     } catch (err) {
+      if (err.canceled) throw err;
       if (err.status === 404 && typeof payload.videoUrl === 'string' && payload.videoUrl.trim()) {
-        await callBackend('/api/v1/videos/ingest', { video_url: payload.videoUrl.trim() }, requestId);
-        return streamChatBackend(chatBody, requestId, onToken || (() => {}));
+        await callBackend(
+          '/api/v1/videos/ingest',
+          { video_url: payload.videoUrl.trim() },
+          requestId,
+          'POST',
+          externalSignal
+        );
+        return streamChatBackend(chatBody, requestId, onToken || (() => {}), externalSignal);
       }
       throw err;
     }
@@ -187,11 +241,30 @@ async function handleApiMessage(message, onToken) {
       throw new Error('No active YouTube video detected.');
     }
     try {
-      return await callBackend('/api/v1/summary', { video_id: payload.videoId.trim() }, requestId);
+      return await callBackend(
+        '/api/v1/summary',
+        { video_id: payload.videoId.trim() },
+        requestId,
+        'POST',
+        externalSignal
+      );
     } catch (err) {
+      if (err.canceled) throw err;
       if (err.status === 404 && typeof payload.videoUrl === 'string' && payload.videoUrl.trim()) {
-        await callBackend('/api/v1/videos/ingest', { video_url: payload.videoUrl.trim() }, requestId);
-        return callBackend('/api/v1/summary', { video_id: payload.videoId.trim() }, requestId);
+        await callBackend(
+          '/api/v1/videos/ingest',
+          { video_url: payload.videoUrl.trim() },
+          requestId,
+          'POST',
+          externalSignal
+        );
+        return callBackend(
+          '/api/v1/summary',
+          { video_id: payload.videoId.trim() },
+          requestId,
+          'POST',
+          externalSignal
+        );
       }
       throw err;
     }
@@ -206,7 +279,7 @@ async function handleApiMessage(message, onToken) {
     }
     const sid = encodeURIComponent(payload.sessionId.trim());
     const vid = encodeURIComponent(payload.videoId.trim());
-    return callBackend(`/api/v1/conversations/${sid}?video_id=${vid}`, null, requestId, 'GET');
+    return callBackend(`/api/v1/conversations/${sid}?video_id=${vid}`, null, requestId, 'GET', externalSignal);
   }
 
   throw new Error(`Unsupported operation: ${type}`);
@@ -220,10 +293,12 @@ chrome.runtime.onConnect.addListener((port) => {
     if (!['INGEST_VIDEO', 'ASK_AI', 'SUMMARY', 'LOAD_HISTORY'].includes(message.type)) return;
 
     const requestId = (message.payload && message.payload.requestId) || 'no-id';
+    const portAbortController = new AbortController();
     let disconnected = false;
     const onDisconnect = () => {
       disconnected = true;
       clearInterval(keepAlive);
+      portAbortController.abort();
     };
     port.onDisconnect.addListener(onDisconnect);
 
@@ -237,12 +312,16 @@ chrome.runtime.onConnect.addListener((port) => {
       }
     }, 15000);
 
-    handleApiMessage(message, (tokenText) => {
-      if (disconnected) return;
-      try {
-        port.postMessage({ type: 'STREAM_CHUNK', requestId, text: tokenText });
-      } catch (_) {}
-    })
+    handleApiMessage(
+      message,
+      (tokenText) => {
+        if (disconnected) return;
+        try {
+          port.postMessage({ type: 'STREAM_CHUNK', requestId, text: tokenText });
+        } catch (_) {}
+      },
+      portAbortController.signal
+    )
       .then((data) => {
         clearInterval(keepAlive);
         if (disconnected) return;
@@ -254,7 +333,7 @@ chrome.runtime.onConnect.addListener((port) => {
       })
       .catch((err) => {
         clearInterval(keepAlive);
-        if (disconnected) return;
+        if (disconnected || err.canceled) return;
         const msg =
           err instanceof TypeError
             ? 'Cannot reach local backend at http://127.0.0.1:8000. Is Uvicorn running?'

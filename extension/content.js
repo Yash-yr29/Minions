@@ -1,4 +1,4 @@
-// Runs on YouTUbe , Detect the Vedio details ,inject in panel , handles timestamps and communicates with the UI.
+// Runs on YouTube, detects video details, injects the panel, handles timestamps, and communicates with the UI.
 (() => {
   const FRAME_ID = 'minions-extension-frame';
   const EXTENSION_ORIGIN = new URL(chrome.runtime.getURL('')).origin;
@@ -9,6 +9,17 @@
   let isOpen = false;
   let lastVideoId = null;
   const pendingPanelMessages = [];
+  const activePorts = new Set();
+
+  function abortActiveRequests() {
+    for (const entry of activePorts) {
+      entry.canceled = true;
+      try {
+        entry.port.disconnect();
+      } catch (_) {}
+    }
+    activePorts.clear();
+  }
 
   function getVideoId(urlStr) {
     try {
@@ -201,7 +212,8 @@
         break;
       case 'ASK_AI':
       case 'SUMMARY':
-      case 'LOAD_HISTORY': {
+      case 'LOAD_HISTORY':
+      case 'INGEST_VIDEO': {
         const reqPayload = data.payload;
         if (!reqPayload || typeof reqPayload !== 'object' || typeof reqPayload.requestId !== 'string') {
           return;
@@ -212,6 +224,8 @@
 
         let settled = false;
         const port = chrome.runtime.connect({ name: 'minions-api' });
+        const portEntry = { port, canceled: false };
+        activePorts.add(portEntry);
 
         port.onMessage.addListener((msg) => {
           if (!msg || msg.requestId !== requestId) return;
@@ -226,6 +240,7 @@
           if (msg.type !== 'RESULT') return;
 
           settled = true;
+          activePorts.delete(portEntry);
           try {
             port.disconnect();
           } catch (_) {}
@@ -255,7 +270,8 @@
         });
 
         port.onDisconnect.addListener(() => {
-          if (settled) return;
+          activePorts.delete(portEntry);
+          if (settled || portEntry.canceled) return;
           settled = true;
           const errMsg =
             (chrome.runtime.lastError && chrome.runtime.lastError.message) ||
@@ -295,6 +311,8 @@
     const currentId = getVideoId(window.location.href);
     if (currentId !== lastVideoId) {
       lastVideoId = currentId;
+      // Abort any in-flight LLM/summary requests for the previous video
+      abortActiveRequests();
       setTimeout(pushVideoInfo, 450);
     }
   }

@@ -11,7 +11,7 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from openai import APIStatusError
 
-logger = logging.getLogger("videomind.api")
+logger = logging.getLogger("minions.api")
 
 from backend.rag_service import (
     BatchLimitExceededError,
@@ -91,7 +91,7 @@ async def lifespan(_app: FastAPI):
 
 
 app = FastAPI(
-    title="VideoMind YouTube RAG API",
+    title="Minions YouTube RAG API",
     version="1.0.0",
     description="Local FastAPI backend for the Minions Chrome Extension.",
     lifespan=lifespan,
@@ -150,10 +150,19 @@ def chat_with_video(request_body: ChatRequest, request: Request):
             question=request_body.question,
             top_k=request_body.top_k,
             session_id=request_body.session_id,
+            video_title=request_body.video_title,
         )
         return ChatResponse(**result)
     except InvalidInputError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
+    except APIStatusError as exc:
+        if getattr(exc, "status_code", None) == 402:
+            raise HTTPException(
+                status_code=402,
+                detail="OpenRouter credit or in-flight limit reached. Please retry in a moment or check your OpenRouter balance.",
+            )
+        logger.exception("Chat OpenRouter API error")
+        raise HTTPException(status_code=503, detail="Upstream LLM service error.")
     except VideoNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
     except ServiceUnavailableError as exc:
@@ -178,10 +187,17 @@ def chat_with_video_stream(request_body: ChatRequest, request: Request):
                 question=request_body.question,
                 top_k=request_body.top_k,
                 session_id=request_body.session_id,
+                video_title=request_body.video_title,
             ):
                 yield f"data: {json.dumps(event)}\n\n"
         except InvalidInputError as exc:
             yield f"data: {json.dumps({'type': 'error', 'status': 400, 'detail': str(exc)})}\n\n"
+        except APIStatusError as exc:
+            if getattr(exc, "status_code", None) == 402:
+                yield f"data: {json.dumps({'type': 'error', 'status': 402, 'detail': 'OpenRouter credit or in-flight limit reached. Please retry in a moment or check your OpenRouter balance.'})}\n\n"
+            else:
+                logger.exception("Chat stream OpenRouter API error")
+                yield f"data: {json.dumps({'type': 'error', 'status': 503, 'detail': 'Upstream LLM service error.'})}\n\n"
         except VideoNotFoundError as exc:
             yield f"data: {json.dumps({'type': 'error', 'status': 404, 'detail': str(exc)})}\n\n"
         except ServiceUnavailableError as exc:

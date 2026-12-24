@@ -83,7 +83,20 @@ class ChatRequest(BaseModel):
         max_length=2000,
         description="User question about the video",
     )
+    video_title: Optional[str] = Field(
+        default=None,
+        max_length=300,
+        description="Active YouTube video title for query context",
+    )
     top_k: int = Field(default=4, ge=1, le=20, description="Number of chunks to retrieve")
+
+    @field_validator("video_title")
+    @classmethod
+    def validate_video_title(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return None
+        clean = v.strip()
+        return clean or None
 
     @field_validator("session_id")
     @classmethod

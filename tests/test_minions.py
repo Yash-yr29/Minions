@@ -16,6 +16,8 @@ from backend.rag_service import RAGService
 from backend.retriever import HybridRetriever, bm25_rank
 from backend.router import QueryRouter
 from backend.schemas import IngestRequest
+from ingestion.YT import extract_video_id
+from ingestion.chunker import split_documents
 
 
 def _build_test_service(tmp_dir: str, max_batch_chars: int = 100, max_map_batches: int = 2):
@@ -168,3 +170,93 @@ def test_concurrent_ingest_lock_batch_limit_and_rate_limit():
         r_429 = client.post("/api/v1/summary", json={"video_id": "dQw4w9WgXcQ"})
         assert r_429.status_code == 429 and "Retry-After" in r_429.headers
         assert client.get("/health").status_code == 200
+
+
+def test_chunker_word_boundary_overlap_preserves_timestamps():
+    docs = [
+        Document(page_content="First segment talks about neural networks.", metadata={"start_time": 0.0, "end_time": 5.0}),
+        Document(page_content="Second segment explains gradient descent clearly.", metadata={"start_time": 5.0, "end_time": 12.0}),
+    ]
+    chunks = split_documents(docs, chunk_size=50, chunk_overlap=18)
+    assert len(chunks) == 2
+    # Overlap should start on a whole word, not cut mid-word
+    assert chunks[1].page_content.startswith("neural networks.") or chunks[1].page_content.startswith("networks.")
+    assert chunks[0].metadata["start_time"] == 0.0
+    assert chunks[1].metadata["end_time"] == 12.0
+
+
+def test_extract_video_id_supports_shorts_watch_and_short_url():
+    assert extract_video_id("https://www.youtube.com/watch?v=dQw4w9WgXcQ") == "dQw4w9WgXcQ"
+    assert extract_video_id("https://youtu.be/dQw4w9WgXcQ") == "dQw4w9WgXcQ"
+    assert extract_video_id("https://www.youtube.com/shorts/dQw4w9WgXcQ") == "dQw4w9WgXcQ"
+
+
+def test_chunker_advances_start_time_across_chunks():
+    docs = [
+        Document(page_content="Segment zero content here " * 3, metadata={"start_time": 0.0, "end_time": 10.0}),
+        Document(page_content="Segment one content here " * 3, metadata={"start_time": 10.0, "end_time": 20.0}),
+        Document(page_content="Segment two content here " * 3, metadata={"start_time": 20.0, "end_time": 30.0}),
+        Document(page_content="Segment three content here " * 3, metadata={"start_time": 30.0, "end_time": 40.0}),
+    ]
+    chunks = split_documents(docs, chunk_size=100, chunk_overlap=20)
+    assert len(chunks) >= 3
+    starts = [c.metadata["start_time"] for c in chunks]
+    assert starts[0] == 0.0
+    assert starts[-1] > 0.0
+    assert all(starts[i] <= starts[i + 1] for i in range(len(starts) - 1))
+
+
+def test_summary_cache_and_retriever_corpus_cache():
+    with tempfile.TemporaryDirectory() as tmp:
+        svc, mock_vs, mock_llm = _build_test_service(tmp, max_batch_chars=500, max_map_batches=5)
+        mock_vs.get.return_value = {
+            "ids": ["1", "2"],
+            "documents": ["Intro to LangChain agents.", "Using bind_tools in LangChain."],
+            "metadatas": [
+                {"start_time": 0.0, "end_time": 10.0},
+                {"start_time": 10.0, "end_time": 20.0},
+            ],
+        }
+        mock_llm.invoke.return_value = "- LangChain tool calling summary."
+
+        first = svc.summarize("dQw4w9WgXcQ")
+        second = svc.summarize("dQw4w9WgXcQ")
+        assert first == second
+        assert mock_llm.invoke.call_count == 1  # second call served from SQLite cache!
+
+        mock_vs.get.reset_mock()
+        retriever = HybridRetriever()
+        retriever.retrieve(mock_vs, "dQw4w9WgXcQ", "bind_tools", top_k=2)
+        retriever.retrieve(mock_vs, "dQw4w9WgXcQ", "LangChain", top_k=2)
+        assert mock_vs.get.call_count == 1  # BM25 corpus served from memory cache!
+        retriever.invalidate("dQw4w9WgXcQ")
+        retriever.retrieve(mock_vs, "dQw4w9WgXcQ", "LangChain", top_k=2)
+        assert mock_vs.get.call_count == 2
+
+
+def test_video_title_resolves_whole_video_opener_and_chat_402():
+    with tempfile.TemporaryDirectory() as tmp:
+        svc, mock_vs, mock_llm = _build_test_service(tmp)
+        app_mod._rag_service = svc
+        app_mod._rate_limiter = app_mod.SlidingWindowRateLimiter({"chat": (30, 60), "summary": (10, 60), "ingest": (10, 60)})
+        client = TestClient(app_mod.app)
+
+        decision = svc.router.route("what is it ??", [], video_title="Snow Leopard Expedition")
+        assert decision.route == "VIDEO_ONLY"
+        assert "Snow Leopard Expedition" in decision.rewritten_question
+
+        import httpx
+        from openai import APIStatusError
+        req = httpx.Request("POST", "https://openrouter.ai/api/v1/chat/completions")
+        resp = httpx.Response(402, request=req)
+        mock_llm.invoke.side_effect = APIStatusError("No credits", response=resp, body=None)
+        r = client.post(
+            "/api/v1/chat",
+            json={
+                "video_id": "dQw4w9WgXcQ",
+                "question": "What did the speaker say in this video?",
+                "video_title": "Demo Video",
+            },
+        )
+        assert r.status_code == 402
+        assert "credit" in r.json()["detail"].lower()

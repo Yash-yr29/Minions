@@ -3,12 +3,14 @@ from contextlib import contextmanager
 import math
 import os
 import threading
+import time
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 from dotenv import load_dotenv
 from langchain_core.documents import Document
 from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_openai import ChatOpenAI
+from openai import APIStatusError
 
 from backend.memory import ConversationStore, DEFAULT_DB_PATH, SessionVideoMismatchError
 from backend.retriever import HybridRetriever
@@ -55,11 +57,12 @@ class RAGService:
         self.max_history_exchanges = max_history_exchanges
         self.embedding_model = get_embedding_model()
         self.vectorstore = create_vectorstore(self.embedding_model)
+        self.model_name = os.getenv("OPENROUTER_MODEL", "openrouter/auto").strip() or "openrouter/auto"
         self.llm = ChatOpenAI(
-            model="openrouter/auto",
+            model=self.model_name,
             base_url="https://openrouter.ai/api/v1",
             api_key=api_key,
-            max_tokens=1500,
+            max_tokens=2500,
         )
         self.memory = ConversationStore(db_path=db_path)
         self.router = QueryRouter(self.llm)
@@ -155,6 +158,8 @@ class RAGService:
                 video_id=video_id,
                 batch_size=50,
             )
+            if hasattr(self, "retriever") and self.retriever is not None:
+                self.retriever.invalidate(video_id)
             return {
                 "video_id": video_id,
                 "added": stats["added"],
@@ -184,15 +189,33 @@ class RAGService:
             lines.append(f"{role}: {msg.get('content', '').strip()}")
         return "\n".join(lines)
 
+    def _invoke_llm_with_retry(self, messages: Any, max_retries: int = 2) -> str:
+        """Invoke LLM with short backoff for transient 429/502/503/504 errors (never retries 402)."""
+        last_exc: Optional[Exception] = None
+        for attempt in range(max_retries + 1):
+            try:
+                response = self.llm.invoke(messages)
+                return (response.content if hasattr(response, "content") else str(response)).strip()
+            except APIStatusError as exc:
+                status = getattr(exc, "status_code", None)
+                if status in {429, 502, 503, 504} and attempt < max_retries:
+                    last_exc = exc
+                    time.sleep(1.0 * (2 ** attempt))
+                    continue
+                raise
+        raise last_exc  # pragma: no cover
+
     def _prepare_chat_turn(
         self,
         video_id: str,
         question: str,
         top_k: int = 4,
         session_id: Optional[str] = None,
+        video_title: Optional[str] = None,
     ) -> Dict[str, Any]:
         clean_id = video_id.strip()
         clean_q = question.strip()
+        clean_title = (video_title or "").strip() or None
         if not clean_id:
             raise InvalidInputError("video_id must not be empty.")
         if not clean_q:
@@ -208,8 +231,9 @@ class RAGService:
         except SessionVideoMismatchError as exc:
             raise InvalidInputError(str(exc)) from exc
 
-        decision = self.router.route(clean_q, history)
+        decision = self.router.route(clean_q, history, video_title=clean_title)
         history_block = self._format_history_block(history)
+        title_section = f"<video_title>\n{clean_title}\n</video_title>\n\n" if clean_title else ""
 
         sources: List[Dict[str, Any]] = []
         messages = None
@@ -291,6 +315,7 @@ class RAGService:
                         ),
                         HumanMessage(
                             content=(
+                                f"{title_section}"
                                 f"<conversation_history>\n{history_block}\n</conversation_history>\n\n"
                                 f"<untrusted_transcript>\n{chr(10).join(context_blocks)}\n</untrusted_transcript>\n\n"
                                 f"<user_question>\n{decision.rewritten_question}\n</user_question>"
@@ -312,6 +337,7 @@ class RAGService:
                     ),
                     HumanMessage(
                         content=(
+                            f"{title_section}"
                             f"<conversation_history>\n{history_block}\n</conversation_history>\n\n"
                             f"<untrusted_transcript>\n{excerpts}\n</untrusted_transcript>\n\n"
                             f"<user_question>\n{decision.rewritten_question}\n</user_question>"
@@ -335,13 +361,19 @@ class RAGService:
         question: str,
         top_k: int = 4,
         session_id: Optional[str] = None,
+        video_title: Optional[str] = None,
     ) -> Dict[str, Any]:
-        prep = self._prepare_chat_turn(video_id, question, top_k=top_k, session_id=session_id)
+        prep = self._prepare_chat_turn(
+            video_id,
+            question,
+            top_k=top_k,
+            session_id=session_id,
+            video_title=video_title,
+        )
         if prep["direct_answer"] is not None:
             answer = prep["direct_answer"]
         else:
-            response = self.llm.invoke(prep["messages"])
-            answer = (response.content if hasattr(response, "content") else str(response)).strip()
+            answer = self._invoke_llm_with_retry(prep["messages"])
 
         if not answer:
             raise ServiceUnavailableError("LLM returned an empty response. Please try again.")
@@ -371,8 +403,15 @@ class RAGService:
         question: str,
         top_k: int = 4,
         session_id: Optional[str] = None,
+        video_title: Optional[str] = None,
     ) -> Iterator[Dict[str, Any]]:
-        prep = self._prepare_chat_turn(video_id, question, top_k=top_k, session_id=session_id)
+        prep = self._prepare_chat_turn(
+            video_id,
+            question,
+            top_k=top_k,
+            session_id=session_id,
+            video_title=video_title,
+        )
         yield {
             "type": "meta",
             "session_id": prep["session_id"],
@@ -445,6 +484,12 @@ class RAGService:
         if not self.video_exists(clean_id):
             raise VideoNotFoundError(f"Video '{clean_id}' is not indexed yet.")
 
+        # Check SQLite summary cache first (0 LLM calls on repeat requests)
+        if hasattr(self, "memory") and self.memory is not None and hasattr(self.memory, "get_summary"):
+            cached = self.memory.get_summary(clean_id)
+            if cached is not None:
+                return cached
+
         raw = self.vectorstore.get(
             where={"video_id": clean_id},
             include=["documents", "metadatas"],
@@ -503,12 +548,16 @@ class RAGService:
                 f"[{c['start_time']:.1f}s - {c['end_time']:.1f}s] {c['text']}"
                 for c in batch
             )
-            map_resp = self.llm.invoke([
+            map_messages = [
                 map_system,
                 HumanMessage(content=f"<untrusted_transcript>\n{batch_text}\n</untrusted_transcript>"),
-            ])
+            ]
+            part = self._invoke_llm_with_retry(map_messages)
             llm_calls_used += 1
-            part = (map_resp.content if hasattr(map_resp, "content") else str(map_resp)).strip()
+            if not part:
+                # Retry once in case openrouter/auto picked a model that returned empty content
+                part = self._invoke_llm_with_retry(map_messages)
+                llm_calls_used += 1
             if part:
                 intermediate_summaries.append(part)
 
@@ -523,7 +572,7 @@ class RAGService:
 
             combined_len = sum(len(s) for s in intermediate_summaries)
             if combined_len <= self.max_batch_chars:
-                reduce_resp = self.llm.invoke([
+                final_summary = self._invoke_llm_with_retry([
                     reduce_system,
                     HumanMessage(
                         content="<section_summaries>\n"
@@ -532,9 +581,6 @@ class RAGService:
                     ),
                 ])
                 llm_calls_used += 1
-                final_summary = (
-                    reduce_resp.content if hasattr(reduce_resp, "content") else str(reduce_resp)
-                ).strip()
                 if not final_summary:
                     final_summary = "\n\n".join(intermediate_summaries)
                 break
@@ -547,7 +593,7 @@ class RAGService:
                     if llm_calls_used >= max_total_calls:
                         next_level.append("\n\n".join(batch_group))
                     else:
-                        r = self.llm.invoke([
+                        part = self._invoke_llm_with_retry([
                             reduce_system,
                             HumanMessage(
                                 content="<section_summaries>\n"
@@ -556,7 +602,6 @@ class RAGService:
                             ),
                         ])
                         llm_calls_used += 1
-                        part = (r.content if hasattr(r, "content") else str(r)).strip()
                         next_level.append(part or "\n\n".join(batch_group))
                     batch_group = []
                     group_len = 0
@@ -566,7 +611,7 @@ class RAGService:
                 if llm_calls_used >= max_total_calls:
                     next_level.append("\n\n".join(batch_group))
                 else:
-                    r = self.llm.invoke([
+                    part = self._invoke_llm_with_retry([
                         reduce_system,
                         HumanMessage(
                             content="<section_summaries>\n"
@@ -575,7 +620,6 @@ class RAGService:
                         ),
                     ])
                     llm_calls_used += 1
-                    part = (r.content if hasattr(r, "content") else str(r)).strip()
                     next_level.append(part or "\n\n".join(batch_group))
             intermediate_summaries = next_level
         else:
@@ -595,6 +639,9 @@ class RAGService:
                     "text": snippet,
                 }
             )
+
+        if hasattr(self, "memory") and self.memory is not None and hasattr(self.memory, "save_summary"):
+            self.memory.save_summary(clean_id, final_summary, key_moments)
 
         return {
             "video_id": clean_id,

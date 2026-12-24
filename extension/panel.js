@@ -1,14 +1,15 @@
 const YOUTUBE_ORIGIN = 'https://www.youtube.com';
 const $ = (id) => document.getElementById(id);
 const fmt = (s) => Math.floor(s / 60) + ':' + String(Math.floor(s % 60)).padStart(2, '0');
-const ts = (s) => `<button class="ts" data-s="${s}">${fmt(s)}</button>`;
 
-let now = 135;
+let now = 0;
 let tt;
 let currentVideoId = null;
 let currentVideoUrl = null;
+let currentVideoTitle = null;
 let currentSessionId = null;
 let loadedHistoryKey = null;
+let preIngestedVideoId = null;
 let reqSeq = 0;
 const pendingRequests = new Map();
 
@@ -37,15 +38,17 @@ function saveSessionId(videoId, sessionId) {
   } catch (_) {}
 }
 
-let marks = [
-  { s: 252, d: 'Loss explained with the hill analogy' },
-  { s: 671, d: 'Backpropagation, step by step' }
-];
-
 function postToParent(type, payload) {
   if (window.parent && window.parent !== window) {
     window.parent.postMessage({ type, payload }, YOUTUBE_ORIGIN);
   }
+}
+
+function clearPendingRequests() {
+  for (const [, pending] of pendingRequests) {
+    if (pending.timeoutId) clearTimeout(pending.timeoutId);
+  }
+  pendingRequests.clear();
 }
 
 function toast(text, undo) {
@@ -74,41 +77,12 @@ function seek(s) {
   postToParent('SEEK', { seconds: s });
 }
 
-function add(s, d) {
-  if (marks.some((m) => m.s === s)) return toast('Already bookmarked');
-  marks.push({ s, d });
-  marks.sort((a, b) => a.s - b.s);
-  draw();
-  toast('Saved ' + fmt(s));
-}
-
-function draw() {
-  $('marks').innerHTML =
-    '<h2>Your saved moments</h2>' +
-    (marks.length
-      ? marks
-          .map(
-            (m, i) =>
-              `<div class="row g">${ts(m.s)}<span>${m.d}</span><button class="ic" data-del="${i}" aria-label="Remove bookmark">×</button></div>`
-          )
-          .join('')
-      : '<p class="mu">No moments yet. Use “Save this moment” while you watch.</p>');
-}
-
 let busy = false;
 function bubble(cls) {
   const d = document.createElement('div');
   d.className = 'msg ' + cls;
   $('chat').append(d);
   return d;
-}
-
-function createTimestampButton(seconds) {
-  const btn = document.createElement('button');
-  btn.className = 'ts';
-  btn.dataset.s = String(Math.floor(seconds));
-  btn.textContent = fmt(seconds);
-  return btn;
 }
 
 function appendInlineFormatted(parent, text) {
@@ -240,6 +214,7 @@ function ask(q) {
     sessionId: currentSessionId,
     videoId: currentVideoId,
     videoUrl: currentVideoUrl,
+    videoTitle: currentVideoTitle,
     question: q.trim()
   });
 }
@@ -251,11 +226,6 @@ document.addEventListener('click', (e) => {
   if (d.s) {
     seek(+d.s);
     toast('Jumped to ' + fmt(+d.s));
-  }
-  if (d.del) {
-    const [m] = marks.splice(+d.del, 1);
-    draw();
-    toast('Bookmark removed', () => add(m.s, m.d));
   }
 });
 
@@ -306,6 +276,17 @@ function requestHistoryForVideo(videoId, sessionId) {
   postToParent('LOAD_HISTORY', { requestId, videoId, sessionId });
 }
 
+function preIngestVideo(videoId, videoUrl) {
+  if (!videoId || !videoUrl || preIngestedVideoId === videoId) return;
+  preIngestedVideoId = videoId;
+  $('status').textContent = 'Indexing video…';
+
+  const requestId = `req_${Date.now()}_${++reqSeq}`;
+  pendingRequests.set(requestId, { op: 'INGEST_VIDEO', videoId });
+  console.log(`[Minions][${requestId}] panel.js -> INGEST_VIDEO`, { videoId });
+  postToParent('INGEST_VIDEO', { requestId, videoId, videoUrl });
+}
+
 function updateVideoInfo(info) {
   if (!info || typeof info !== 'object') return;
   const nextVideoId = info.videoId || null;
@@ -313,9 +294,11 @@ function updateVideoInfo(info) {
 
   currentVideoId = nextVideoId;
   currentVideoUrl = info.url || null;
+  currentVideoTitle = typeof info.title === 'string' && info.title.trim() ? info.title.trim() : null;
 
   if (videoChanged) {
     busy = false;
+    clearPendingRequests();
     clearChatMessages();
     currentSessionId = currentVideoId ? getOrCreateSessionId(currentVideoId) : null;
     if (currentVideoId && currentSessionId) {
@@ -334,6 +317,9 @@ function updateVideoInfo(info) {
     thumb.textContent = '';
   }
   $('status').textContent = info.videoId ? 'Video detected' : 'Looking for a video…';
+  if (currentVideoId && currentVideoUrl && !p.classList.contains('off')) {
+    preIngestVideo(currentVideoId, currentVideoUrl);
+  }
   if (typeof info.currentTime === 'number' && Number.isFinite(info.currentTime)) {
     now = info.currentTime;
   }
@@ -354,6 +340,9 @@ window.addEventListener('message', (event) => {
       if (data.payload && data.payload.open) {
         p.classList.remove('off', 'min');
         $('min').textContent = '−';
+        if (currentVideoId && currentVideoUrl) {
+          preIngestVideo(currentVideoId, currentVideoUrl);
+        }
       }
       break;
     case 'API_STREAM': {
@@ -383,6 +372,13 @@ window.addEventListener('message', (event) => {
         break;
       }
 
+      if (pending.op === 'INGEST_VIDEO') {
+        if (pending.videoId === currentVideoId) {
+          $('status').textContent = 'Video ready';
+        }
+        break;
+      }
+
       if (payload.data && payload.data.session_id && currentVideoId) {
         currentSessionId = payload.data.session_id;
         saveSessionId(currentVideoId, currentSessionId);
@@ -405,8 +401,12 @@ window.addEventListener('message', (event) => {
       if (pending.timeoutId) clearTimeout(pending.timeoutId);
       pendingRequests.delete(payload.requestId);
       console.warn(`[Minions][${payload.requestId}] panel.js <- API_ERROR:`, payload.error);
-      if (pending.op === 'LOAD_HISTORY') {
-        // Gracefully ignore history load errors so user can still chat
+      if (pending.op === 'LOAD_HISTORY' || pending.op === 'INGEST_VIDEO') {
+        if (pending.op === 'INGEST_VIDEO' && pending.videoId === currentVideoId) {
+          preIngestedVideoId = null;
+          $('status').textContent = 'Video detected';
+        }
+        // Gracefully ignore background pre-ingest/history errors so user can still chat
         break;
       }
       renderError(pending.el, payload.error);
@@ -439,5 +439,4 @@ $('size').onclick = () => {
   postToParent('PANEL_RESIZE', { minimized: false, big });
 };
 
-draw();
 postToParent('REQUEST_VIDEO_INFO', {});
