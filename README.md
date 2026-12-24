@@ -17,14 +17,7 @@ Built using a local FastAPI backend and a Hybrid RAG pipeline that combines sema
 ---
 
 ## 📸 Screenshots
-
-### Video Q&A (Live Streaming)
-![Minions Chat](docs/chat.png)
-
-### Video Summary (Map-Reduce + Cached in SQLite)
-![Minions Summary](docs/summary.png)
-
----
+- see in docs.
 
 ## ✨ Features
 
